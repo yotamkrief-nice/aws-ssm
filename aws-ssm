@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""
+aws-ssm -- pick an SSM-managed instance in the account you are already in and
+open a Session Manager connection to it: a shell, a port-forward, or ssh.
+
+The normal flow is
+
+    aws-switch            # land in an account (exports AWS_PROFILE/AWS_REGION)
+    aws-ssm               # pick a jump server, get a shell
+
+so this command deliberately does *not* choose an account: it reads
+AWS_PROFILE / AWS_REGION out of the environment aws-switch set up. If the SSO
+token has expired underneath you it is refreshed in place, no browser needed.
+
+Companion to (and dependent on) aws-switch -- https://github.com/yotamkrief-nice/aws-switch.
+The picker, the colors and the SSO plumbing are imported from that core at
+runtime rather than copied, so a fix there is a fix here.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+# our own state dir: uninstalling aws-switch (rm -rf ~/.aws/aws-switch) must not
+# take this cache with it
+STATE_DIR = os.path.join(HOME, ".aws", "aws-ssm")
+LAST_FILE = os.path.join(STATE_DIR, "last.json")
+
+# Instances come and go far more often than accounts do, so this cache exists
+# only to make the picker feel instant when you connect twice in a row.
+INSTANCE_CACHE_TTL = 600
+
+PLUGIN = "session-manager-plugin"
+PLUGIN_DOCS = (
+    "https://docs.aws.amazon.com/systems-manager/latest/userguide/"
+    "session-manager-working-with-install-plugin.html"
+)
+
+DOC_SHELL = None  # the service default (SSM-SessionManagerRunShell)
+DOC_PORT = "AWS-StartPortForwardingSession"
+DOC_REMOTE = "AWS-StartPortForwardingSessionToRemoteHost"
+DOC_SSH = "AWS-StartSSHSession"
+
+JUMP_PAT = re.compile(r"jump|bastion|jmpbox|jump-?box|jmp\b", re.I)
+INSTANCE_ID = re.compile(r"^(i-|mi-)[0-9a-z]{8,}$", re.I)
+
+
+# ---------------------------------------------------------------- shared core
+
+
+def load_core():
+    """Import the aws-switch core by path -- it has no .py suffix, so the normal
+    import machinery will not find it and we hand it a loader. Installed copy
+    first, then a sibling checkout, so running straight out of a clone works."""
+    here = os.path.dirname(os.path.abspath(os.path.realpath(__file__)))
+    for cand in (
+        os.environ.get("AWS_SWITCH_CORE", ""),
+        os.path.join(HOME, ".local", "bin", "aws-switch"),
+        os.path.join(here, "aws-switch"),
+        os.path.join(os.path.dirname(here), "aws-switch", "aws-switch"),
+    ):
+        if not cand or not os.path.isfile(cand):
+            continue
+        loader = importlib.machinery.SourceFileLoader("aws_switch_core", cand)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        saved = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True  # don't litter ~/.local/bin with __pycache__
+        try:
+            loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = saved
+        return mod
+    print(
+        "aws-ssm: cannot find the aws-switch core, which this command is built on.\n"
+        "         Expected it at ~/.local/bin/aws-switch. Install it with:\n"
+        "           git clone git@github.com:yotamkrief-nice/aws-switch.git\n"
+        "           cd aws-switch && ./install.sh\n"
+        "         (or point AWS_SWITCH_CORE at the file yourself)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+sw = load_core()
+
+bold, dim, green, yellow, red, cyan = sw.bold, sw.dim, sw.green, sw.yellow, sw.red, sw.cyan
+say, ask = sw.say, sw.ask
+
+
+def die(msg, code=1):
+    say(red("aws-ssm:"), msg)
+    sys.exit(code)
+
+
+sw.die = die  # so failures raised inside the shared core are labelled correctly
+
+
+# ---------------------------------------------------------------- aws calls
+
+
+def aws(argv, profile, region, capture=True):
+    cmd = ["aws"] + argv
+    if profile:
+        cmd += ["--profile", profile]
+    if region:
+        cmd += ["--region", region]
+    return sw.run(cmd, capture=capture)
+
+
+AUTH_ERR = re.compile(
+    r"expired|ExpiredToken|InvalidGrant|SSOTokenLoad|refreshable|"
+    r"sso session|sso-session|Error loading SSO Token|forbidden",
+    re.I,
+)
+
+
+def relogin(profile):
+    """Refresh (or re-establish) the SSO token the profile hangs off."""
+    cp = sw.read_config()
+    prof = sw.profiles(cp).get(profile or "default", {})
+    session = prof.get("sso_session")
+    session_name, start_url, sso_region = sw.resolve_session(cp, session)
+    sw.ensure_token(cp, session_name, start_url, sso_region)
+
+
+def aws_json(argv, profile, region, retry_auth=True):
+    r = aws(argv + ["--output", "json"], profile, region)
+    if r.returncode != 0:
+        err = (r.stderr or "").strip()
+        if retry_auth and AUTH_ERR.search(err):
+            say(yellow("!"), "AWS rejected the current credentials, refreshing…")
+            relogin(profile)
+            return aws_json(argv, profile, region, retry_auth=False)
+        die(err.splitlines()[-1] if err else f"aws {' '.join(argv[:2])} failed")
+    try:
+        return json.loads(r.stdout or "{}")
+    except ValueError:
+        die(f"unparseable json from aws {' '.join(argv[:2])}")
+
+
+# ---------------------------------------------------------------- environment
+
+
+def resolve_env(args):
+    """Figure out which profile/region we are pointed at, from flags then env
+    then ~/.aws/config -- the same precedence the AWS CLI itself uses."""
+    cp = sw.read_config()
+    profile = args.profile or os.environ.get("AWS_PROFILE")
+    region = (
+        args.region
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+    )
+    if not region:
+        region = sw.profiles(cp).get(profile or "default", {}).get("region")
+    if not region:
+        region = sw.profiles(cp).get("default", {}).get("region")
+
+    if not profile:
+        say(
+            yellow("!"),
+            "no AWS_PROFILE in this shell; using the default profile "
+            + dim("(run aws-switch first to pick an account)"),
+        )
+    if not region:
+        die("no region known: pass --region or run aws-switch")
+    return profile, region
+
+
+def account_of(profile, region):
+    """(account_id, label) without paying for sts when we don't have to. The
+    profile's own sso_account_id is authoritative; AWS_SWITCH_ACCOUNT_NAME is
+    only a label, and only trustworthy if its id still agrees (someone may have
+    exported AWS_PROFILE by hand since aws-switch last ran)."""
+    cp = sw.read_config()
+    conf_id = sw.profiles(cp).get(profile or "default", {}).get("sso_account_id")
+    env_id = os.environ.get("AWS_SWITCH_ACCOUNT_ID")
+    env_name = os.environ.get("AWS_SWITCH_ACCOUNT_NAME")
+    if conf_id:
+        return conf_id, (env_name if env_id == conf_id and env_name else conf_id)
+    if env_id and (not profile or profile == os.environ.get("AWS_PROFILE")):
+        return env_id, env_name or env_id
+    ident = aws_json(["sts", "get-caller-identity"], profile, region)
+    return ident["Account"], ident["Account"]
+
+
+# ---------------------------------------------------------------- inventory
+
+
+def cache_path(account, region):
+    return os.path.join(STATE_DIR, f"instances-{account}-{region}.json")
+
+
+def load_cache(account, region, refresh):
+    path = cache_path(account, region)
+    if refresh or not os.path.exists(path):
+        return None
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if time.time() - data.get("fetched_at", 0) > INSTANCE_CACHE_TTL:
+        return None
+    return data.get("instances")
+
+
+def save_cache(account, region, instances):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = cache_path(account, region) + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"fetched_at": time.time(), "instances": instances}, fh, indent=1)
+    os.replace(tmp, cache_path(account, region))
+
+
+def decorate_from_ec2(rows, profile, region):
+    """SSM only knows the hostname; the Name tag, instance type and AZ live in
+    EC2. A role may have ssm:* without ec2:DescribeInstances, so a failure here
+    downgrades the listing instead of killing it."""
+    ids = [i for i in rows if i.startswith("i-")]
+    for start in range(0, len(ids), 180):
+        chunk = ids[start : start + 180]
+        r = aws(
+            [
+                "ec2", "describe-instances",
+                "--filters", "Name=instance-id,Values=" + ",".join(chunk),
+                "--output", "json",
+            ],
+            profile,
+            region,
+        )
+        if r.returncode != 0:
+            last = (r.stderr or "").strip().splitlines()
+            say(yellow("!"), "ec2:DescribeInstances failed; showing SSM hostnames only")
+            if last:
+                say(dim("  " + last[-1]))
+            return
+        for res in json.loads(r.stdout or "{}").get("Reservations", []):
+            for inst in res.get("Instances", []):
+                row = rows.get(inst.get("InstanceId"))
+                if not row:
+                    continue
+                tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+                row["tags"] = tags
+                row["name"] = tags.get("Name") or row["name"]
+                row["type"] = inst.get("InstanceType", "")
+                row["az"] = inst.get("Placement", {}).get("AvailabilityZone", "")
+                row["vpc"] = inst.get("VpcId", "")
+                row["state"] = inst.get("State", {}).get("Name", "")
+                row["ip"] = inst.get("PrivateIpAddress") or row["ip"]
+
+
+def fetch_instances(profile, region):
+    info = aws_json(
+        ["ssm", "describe-instance-information"], profile, region
+    ).get("InstanceInformationList", [])
+    rows = {}
+    for i in info:
+        iid = i.get("InstanceId") or ""
+        if not iid:
+            continue
+        rows[iid] = {
+            "id": iid,
+            "name": i.get("ComputerName") or iid,
+            "status": i.get("PingStatus") or "Unknown",
+            "platform": (i.get("PlatformName") or i.get("PlatformType") or "").strip(),
+            "platform_type": i.get("PlatformType") or "",
+            "ip": i.get("IPAddress") or "",
+            "agent": i.get("AgentVersion") or "",
+            "kind": i.get("ResourceType") or "EC2Instance",
+            "type": "",
+            "az": "",
+            "vpc": "",
+            "state": "",
+            "tags": {},
+        }
+    decorate_from_ec2(rows, profile, region)
+    out = list(rows.values())
+    for r in out:
+        r["jump"] = bool(JUMP_PAT.search(" ".join([r["name"]] + list(r["tags"].values()))))
+    return sort_rows(out)
+
+
+def sort_rows(rows):
+    # reachable first, then the jump boxes this command exists for, then name
+    return sorted(
+        rows, key=lambda r: (r["status"] != "Online", not r.get("jump"), r["name"].lower())
+    )
+
+
+def synthetic(iid):
+    """An instance id passed explicitly that SSM did not list -- try it anyway,
+    since start-session can be permitted where DescribeInstanceInformation is not."""
+    return {
+        "id": iid, "name": iid, "status": "Online", "platform": "", "platform_type": "",
+        "ip": "", "agent": "", "kind": "EC2Instance", "type": "", "az": "", "vpc": "",
+        "state": "", "tags": {}, "jump": False, "unverified": True,
+    }
+
+
+# ---------------------------------------------------------------- selection
+
+
+def row_of(r):
+    """-> (left, right, haystack); plain text only, the TUI does the styling."""
+    bits = [r["id"]]
+    for v in (r["ip"], r["type"], r["az"]):
+        if v:
+            bits.append(v)
+    if r["status"] != "Online":
+        bits.append(r["status"].lower())
+    if r.get("jump"):
+        bits.append("[jump]")
+    hay = " ".join(
+        [r["name"], r["id"], r["ip"], r["type"], r["az"], r["vpc"], r["platform"]]
+        + list(r["tags"].values())
+    )
+    return r["name"], "  ".join(bits), hay
+
+
+def hay_of(r):
+    return row_of(r)[2]
+
+
+def choose_plain(rows):
+    if not sw.is_tty():
+        die("ambiguous target and no terminal to prompt on")
+    view = list(rows)
+
+    def show(items):
+        say("")
+        width = min(max((len(i["name"]) for i in items), default=10), 40)
+        for n, r in enumerate(items, 1):
+            mark = green(" ●") if r["status"] == "Online" else dim(" ○")
+            say(
+                f"{mark}{cyan(f'{n:>3}')}) {bold(r['name'][:width].ljust(width))}  "
+                + dim(row_of(r)[1])
+            )
+        say("")
+
+    show(view)
+    while True:
+        pick = ask(
+            bold("target") + dim(" (number, text to filter, 'a' for all, q to quit)") + ": "
+        )
+        if pick.lower() in ("q", "quit", "exit"):
+            sys.exit(130)
+        if pick.lower() == "a":
+            view = list(rows)
+            show(view)
+            continue
+        if pick.isdigit() and 1 <= int(pick) <= len(view):
+            return view[int(pick) - 1]
+        hits = sw.fuzzy_filter(rows, pick, hay_of)
+        if len(hits) == 1:
+            return hits[0]
+        if not hits:
+            say(red(f"no match for {pick!r}"))
+            continue
+        view = hits
+        show(view)
+
+
+def resolve_query(rows, query):
+    """Narrow by increasingly loose matching, so a query that literally appears
+    in one name wins over the fuzzier subsequence hits ('jump' should land on
+    the jump server, not also on dev-illum-*j*enkins-ci-sla*v*e)."""
+    exact = [r for r in rows if query.lower() in (r["id"].lower(), r["name"].lower())]
+    if len(exact) == 1:
+        return exact, True
+    substr = [r for r in rows if all(t in hay_of(r).lower() for t in query.lower().split())]
+    if len(substr) == 1:
+        return substr, True
+    fuzzy = sw.fuzzy_filter(rows, query, hay_of)
+    if len(fuzzy) == 1:
+        return fuzzy, True
+    return (substr or fuzzy), False
+
+
+def pick_target(rows, query, title, plain=False, all_rows=None):
+    if len(rows) == 1 and not query:
+        return rows[0]  # nothing to choose between (e.g. -j in a one-bastion account)
+
+    if query and INSTANCE_ID.match(query):
+        # an id is exact by construction; never let it fuzzy-match its neighbours.
+        # look in the unfiltered set so an offline id still gets its real status
+        for r in all_rows or rows:
+            if r["id"].lower() == query.lower():
+                return r
+        say(yellow("!"), f"{query} is not registered in SSM here; trying anyway")
+        return synthetic(query)
+
+    if query:
+        hits, unique = resolve_query(rows, query)
+        if unique:
+            return hits[0]
+        if not hits:
+            die(f"no SSM target matches {query!r} (try -r to refresh, or --region)")
+
+    if sw.use_tui(plain):
+        picked = sw.tui_pick(
+            rows,
+            row_of,
+            title,
+            query=query or "",
+            marker_of=lambda r: "●" if r["status"] == "Online" else " ",
+        )
+        if picked is not None:
+            return picked
+        # no raw mode available -> numbered prompt
+
+    if query:
+        hits, unique = resolve_query(rows, query)
+        if unique:
+            return hits[0]
+        say(yellow(f"{len(hits)} targets match {query!r}:"))
+        rows = hits
+    return choose_plain(rows)
+
+
+# ---------------------------------------------------------------- plugin
+
+
+def install_plugin():
+    """Fetch and install the session manager plugin, after showing the exact
+    commands -- this needs sudo, so it never happens without a confirmation."""
+    machine = os.uname().machine
+    arch = "arm64" if machine in ("aarch64", "arm64") else "64bit"
+    if shutil.which("dpkg"):
+        url = f"https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_{arch}/session-manager-plugin.deb"
+        pkg, cmd = "session-manager-plugin.deb", "sudo dpkg -i"
+    elif shutil.which("rpm"):
+        url = f"https://s3.amazonaws.com/session-manager-downloads/plugin/latest/linux_{arch}/session-manager-plugin.rpm"
+        pkg, cmd = "session-manager-plugin.rpm", "sudo yum install -y"
+    else:
+        die(f"unrecognised distro; install the plugin by hand: {PLUGIN_DOCS}")
+
+    dest = os.path.join(tempfile.gettempdir(), pkg)
+    say(bold("This will run:"))
+    say(f"  curl -fsSL {url} -o {dest}")
+    say(f"  {cmd} {dest}")
+    if (ask("\nproceed? [y/N]: ") or "n").lower() not in ("y", "yes"):
+        say(dim("aborted"))
+        return 130
+    r = subprocess.run(["bash", "-c", f"set -e; curl -fsSL {url!r} -o {dest!r}; {cmd} {dest!r}"])
+    if r.returncode != 0:
+        die("plugin install failed")
+    say(green("✓"), f"{PLUGIN} installed at {shutil.which(PLUGIN) or '(not on PATH yet)'}")
+    return 0
+
+
+def require_plugin():
+    if shutil.which(PLUGIN):
+        return
+    say(red("aws-ssm:"), f"{PLUGIN} is not installed -- the AWS CLI cannot run a session without it")
+    say("")
+    say("  " + bold("aws-ssm --install-plugin") + dim("   (downloads it and installs with sudo)"))
+    say(dim(f"  manual instructions: {PLUGIN_DOCS}"))
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------- connecting
+
+
+def free_port(preferred=None):
+    """Prefer the obvious local port, fall back to whatever the OS hands out."""
+    for cand in ([int(preferred)] if preferred else []) + [0]:
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", cand))
+            return s.getsockname()[1]
+        except OSError:
+            if preferred and cand == int(preferred):
+                say(yellow("!"), f"local port {cand} is busy, picking a free one")
+        finally:
+            s.close()
+    die("could not find a free local port")
+
+
+def remember(account, region, iid):
+    try:
+        with open(LAST_FILE) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    data[f"{account}/{region}"] = iid
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LAST_FILE, "w") as fh:
+        json.dump(data, fh, indent=1)
+
+
+def recall(account, region):
+    try:
+        with open(LAST_FILE) as fh:
+            return json.load(fh).get(f"{account}/{region}")
+    except (OSError, ValueError):
+        return None
+
+
+def check_reachable(row):
+    if row.get("unverified") or row["status"] == "Online":
+        return
+    die(
+        f"{row['name']} ({row['id']}) is {row['status']} in SSM -- the agent is not "
+        "reporting, so no session can start"
+        + (f"; the instance is {row['state']}" if row.get("state") else "")
+    )
+
+
+DRY_RUN = False
+
+
+def launch(cmd):
+    """Hand the tty over to aws/ssh so signals, resize and exit codes are theirs."""
+    if DRY_RUN:
+        print(" ".join(shlex.quote(a) for a in cmd))
+        sys.exit(0)
+    sys.stderr.flush()
+    os.execvp(cmd[0], cmd)
+
+
+def start_session(profile, region, target, doc=None, params=None, reason=None):
+    if not DRY_RUN:
+        require_plugin()
+    cmd = ["aws", "ssm", "start-session", "--target", target]
+    if doc:
+        cmd += ["--document-name", doc]
+    if params:
+        cmd += ["--parameters", json.dumps(params)]
+    if reason:
+        cmd += ["--reason", reason]
+    if profile:
+        cmd += ["--profile", profile]
+    cmd += ["--region", region]
+    launch(cmd)
+
+
+def ssh_over_ssm(profile, region, row, user, extra):
+    if not DRY_RUN:
+        require_plugin()
+        if not shutil.which("ssh"):
+            die("ssh is not on PATH")
+    proxy = ["aws", "ssm", "start-session", "--target", "%h",
+             "--document-name", DOC_SSH, "--parameters", "portNumber=%p"]
+    if profile:
+        proxy += ["--profile", profile]
+    proxy += ["--region", region]
+    # ssh runs ProxyCommand through /bin/sh; %h and %p survive shlex.quote untouched
+    cmd = ["ssh", "-o", "ProxyCommand=" + " ".join(shlex.quote(a) for a in proxy)] + list(extra)
+    cmd.append(f"{user}@{row['id']}" if user else row["id"])
+    say(green("→"), f"ssh {user + '@' if user else ''}{row['name']} {dim('(' + row['id'] + ')')}")
+    launch(cmd)
+
+
+def default_ssh_user(row):
+    p = (row["platform"] + " " + row["name"]).lower()
+    for needle, user in (("ubuntu", "ubuntu"), ("debian", "admin"), ("suse", "ec2-user")):
+        if needle in p:
+            return user
+    return "ec2-user"
+
+
+# ---------------------------------------------------------------- output
+
+
+def cmd_list(rows):
+    # stdout, so `aws-ssm -l | grep jump` works
+    width = min(max((len(r["name"]) for r in rows), default=10), 44)
+    for r in rows:
+        print(
+            f"{r['id']:<20} {r['status']:<14} {r['name'][:width].ljust(width)} "
+            f"{r['ip']:<16} {r['type']:<12} {r['az']:<12} {r['vpc']:<22}"
+            + ("  jump" if r.get("jump") else "")
+        )
+
+
+def describe(row, account_label, region):
+    say("")
+    say(green("✓"), bold(row["name"]) + dim(f"  ({row['id']})"))
+    say(f"  account : {account_label}")
+    say(f"  region  : {region}")
+    if row["ip"]:
+        say(f"  address : {row['ip']}")
+    if row["type"] or row["az"]:
+        say(f"  instance: {' '.join(x for x in (row['type'], row['az']) if x)}")
+    if row["platform"]:
+        say(f"  platform: {row['platform']}")
+    say("")
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="aws-ssm",
+        description="Open a Session Manager shell, tunnel or ssh to an SSM-managed "
+                    "instance in the account you are currently switched into.",
+    )
+    ap.add_argument("query", nargs="?", help="instance name / id / ip to match ('-' = last target)")
+    ap.add_argument("--profile", help="profile to use instead of $AWS_PROFILE")
+    ap.add_argument("--region", help="region to look in instead of $AWS_REGION")
+    ap.add_argument("-l", "--list", action="store_true", help="list managed instances and exit")
+    ap.add_argument("-r", "--refresh", action="store_true", help="refetch the instance list")
+    ap.add_argument("-j", "--jump", action="store_true", help="only jump/bastion hosts")
+    ap.add_argument("--tag", action="append", metavar="K=V", help="filter by tag (repeatable)")
+    ap.add_argument("--offline", action="store_true", help="include instances SSM cannot reach")
+    ap.add_argument("-p", "--port", type=int, metavar="N",
+                    help="forward a port on the instance itself to localhost")
+    ap.add_argument("-t", "--tunnel", metavar="HOST:PORT",
+                    help="forward HOST:PORT reached *through* the instance to localhost")
+    ap.add_argument("-L", "--local-port", type=int, metavar="N", help="local end of the tunnel")
+    ap.add_argument("--ssh", nargs="?", const="", metavar="USER",
+                    help="ssh over SSM (user guessed from the platform if omitted)")
+    ap.add_argument("--document", help="run a custom SSM session document")
+    ap.add_argument("--parameters", help="json parameters for --document")
+    ap.add_argument("--reason", help="reason recorded in the session audit trail")
+    ap.add_argument("--plain", action="store_true", help="numbered prompt instead of the picker")
+    ap.add_argument("--dry-run", action="store_true", help="print the command instead of running it")
+    ap.add_argument("--install-plugin", action="store_true", help=f"install {PLUGIN}")
+    ap.epilog = "anything after a bare -- is passed straight to ssh (with --ssh)"
+
+    # split on `--` ourselves: argparse.REMAINDER would swallow every flag that
+    # follows the query, so `aws-ssm jump --ssh` would silently open a shell
+    argv, ssh_extra = sys.argv[1:], []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, ssh_extra = argv[:cut], argv[cut + 1 :]
+    args = ap.parse_args(argv)
+
+    if args.install_plugin:
+        sys.exit(install_plugin())
+
+    global DRY_RUN
+    DRY_RUN = args.dry_run
+
+    # validate up front: nobody should sit through the picker to be told the
+    # port spec was wrong
+    fwd_host, fwd_port = "", None
+    if args.tunnel:
+        fwd_host, _, spec = args.tunnel.rpartition(":")
+        if not fwd_host or not spec.isdigit():
+            die("--tunnel wants HOST:PORT, e.g. --tunnel my-db.internal:5432")
+        fwd_port = spec
+    elif args.port:
+        fwd_port = str(args.port)
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    profile, region = resolve_env(args)
+    account, label = account_of(profile, region)
+
+    rows = load_cache(account, region, args.refresh)
+    if rows is None:
+        say(dim(f"listing SSM targets in {label} / {region} …"))
+        rows = fetch_instances(profile, region)
+        save_cache(account, region, rows)
+    else:
+        rows = sort_rows(rows)
+
+    query = args.query
+    if query == "-":
+        query = recall(account, region)
+        if not query:
+            die(f"no previous target recorded for {label} / {region}")
+
+    if not rows:
+        die(
+            f"no SSM-managed instances in {label} / {region}. "
+            "Wrong region? try --region <r>, or -r to refresh the cache"
+        )
+
+    view = rows
+    if not args.offline:
+        view = [r for r in view if r["status"] == "Online"]
+    if args.jump:
+        view = [r for r in view if r.get("jump")]
+    for spec in args.tag or []:
+        k, eq, v = spec.partition("=")
+        if eq:  # Key=substring; tag keys are case sensitive in AWS, values are not here
+            view = [r for r in view if v.lower() in r["tags"].get(k, "").lower()]
+        else:  # bare Key: just require the tag to be present
+            view = [r for r in view if k in r["tags"]]
+    if not view:
+        if args.jump or args.tag:
+            hint = f"none of the {len(rows)} targets matched the filters"
+        elif not args.offline:
+            hint = f"all {len(rows)} of them are offline (--offline lists them anyway)"
+        else:
+            hint = "nothing is registered"
+        die(f"nothing to connect to in {label} / {region}: {hint}")
+
+    if args.list:
+        cmd_list(view)
+        return
+
+    title = f"SSM targets · {label} · {region}"
+    row = pick_target(view, query, title, args.plain, all_rows=rows)
+    check_reachable(row)
+    if not DRY_RUN:
+        remember(account, region, row["id"])
+
+    if args.ssh is not None:
+        user = args.ssh or default_ssh_user(row)
+        describe(row, label, region)
+        ssh_over_ssm(profile, region, row, user, ssh_extra)
+
+    if fwd_port:
+        host, rport = fwd_host, fwd_port
+        doc = DOC_REMOTE if host else DOC_PORT
+        lport = free_port(args.local_port or rport)
+        params = {"portNumber": [rport], "localPortNumber": [str(lport)]}
+        if host:
+            params["host"] = [host]
+        describe(row, label, region)
+        say(
+            green("→"),
+            f"tunnel  {bold('localhost:' + str(lport))}  →  "
+            + bold(f"{host or row['name']}:{rport}")
+            + dim(f"  via {row['id']}"),
+        )
+        say(dim("  ctrl-c to close it"))
+        say("")
+        start_session(profile, region, row["id"], doc, params, args.reason)
+
+    if args.document:
+        params = json.loads(args.parameters) if args.parameters else None
+        describe(row, label, region)
+        start_session(profile, region, row["id"], args.document, params, args.reason)
+
+    describe(row, label, region)
+    say(dim("  starting a shell — type exit to leave"))
+    say("")
+    start_session(profile, region, row["id"], DOC_SHELL, None, args.reason)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        say("")
+        sys.exit(130)
